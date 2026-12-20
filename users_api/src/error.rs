@@ -3,6 +3,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use std::borrow::Cow;
+
 use serde_json::json;
 
 // One error type for the whole API, like a custom error struct in Go
@@ -12,7 +14,7 @@ pub enum AppError {
     #[error("not found")]
     NotFound,
     #[error("{0}")]
-    BadRequest(String),
+    BadRequest(&'static str), // fixed messages need no allocation
     #[error("email already exists")]
     Conflict,
     #[error(transparent)]
@@ -31,9 +33,12 @@ impl IntoResponse for AppError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
-        let message = match &self {
-            AppError::Database(_) => "internal error".to_string(), // don't leak details
-            other => other.to_string(),
+        // Cow: borrow the fixed messages, allocate only if we must format one.
+        let message: Cow<'static, str> = match self {
+            AppError::NotFound => "not found".into(),
+            AppError::BadRequest(msg) => msg.into(),
+            AppError::Conflict => "email already exists".into(),
+            AppError::Database(_) => "internal error".into(), // don't leak details
         };
         (status, Json(json!({ "error": message }))).into_response()
     }

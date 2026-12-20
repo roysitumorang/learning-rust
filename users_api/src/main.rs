@@ -8,6 +8,18 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+// mimalloc is faster than the system allocator when many threads allocate
+// at once, which is exactly what a busy Tokio server does.
+#[cfg(not(feature = "dhat-heap"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Allocation profiling, the Rust cousin of Go's pprof allocs profile.
+// Build with --features dhat-heap; stop with Ctrl+C to write dhat-heap.json.
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
 // Shared state handed to every handler. Clone is cheap: PgPool is an Arc inside.
 #[derive(Clone)]
 pub struct AppState {
@@ -16,6 +28,9 @@ pub struct AppState {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "dhat-heap")]
+    let _profiler = dhat::Profiler::new_heap();
+
     // Structured logging, like slog / zap. Control with RUST_LOG=debug
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
@@ -48,6 +63,8 @@ async fn main() -> anyhow::Result<()> {
 
 // Finish in-flight requests on Ctrl+C, like http.Server.Shutdown in Go
 async fn shutdown_signal() {
-    tokio::signal::ctrl_c().await.expect("install Ctrl+C handler");
+    tokio::signal::ctrl_c()
+        .await
+        .expect("install Ctrl+C handler");
     tracing::info!("shutting down");
 }

@@ -4,7 +4,8 @@ A Rust tutorial written for Go programmers who want to use Rust for backend work
 Every concept is compared to the Go code you already know.
 
 - **[TUTORIAL.md](TUTORIAL.md)**: the full tutorial, from setup and ownership to async Tokio and a production-style web API.
-- **[users_api/](users_api/)**: the capstone project from section 13, a CRUD REST API built with Axum, SQLx and Postgres.
+- **[users_api/](users_api/)**: the capstone project from section 13, a CRUD REST API built with Axum, SQLx and Postgres, including the performance tuning from section 14.
+- **[perf_examples/](perf_examples/)**: before-and-after examples from section 14, with criterion benchmarks (`cargo bench`) and dhat allocation counts (`cargo run --release --example alloc_counts`).
 
 ## Contents
 
@@ -22,7 +23,8 @@ Every concept is compared to the Go code you already know.
 11. Concurrency with threads and channels
 12. Async Rust with Tokio
 13. Capstone: a REST API with Axum, SQLx and Postgres
-14. Go to Rust cheat sheet and next steps
+14. High performance and low allocation
+15. Go to Rust cheat sheet and next steps
 
 ## Run the capstone API
 

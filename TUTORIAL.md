@@ -4,7 +4,7 @@ _Last updated: 2026-12-20_
 
 ## How to use this tutorial
 
-You already know how to build backends in Go, so this tutorial skips “what is a variable” and focuses on what is different in Rust. Each section shows the Go code you would write, then the Rust version, then explains the gap. Sections 1 to 5 are the basics, 6 to 9 are intermediate, 10 to 12 are advanced, and section 13 puts it all together as a REST API with Axum, SQLx and Postgres.
+You already know how to build backends in Go, so this tutorial skips “what is a variable” and focuses on what is different in Rust. Each section shows the Go code you would write, then the Rust version, then explains the gap. Sections 1 to 5 are the basics, 6 to 9 are intermediate, 10 to 12 are advanced, section 13 puts it all together as a REST API with Axum, SQLx and Postgres, and section 14 makes code fast and low-allocation, then tunes that API.
 
 Type every example into a project and run it. Rust is learned by fighting the compiler a little, and its error messages are written to teach you.
 
@@ -1885,9 +1885,352 @@ curl localhost:3000/users/1                       # 404 {"error":"not found"}
 - **Testability.** Put DB access behind a trait (`trait UserRepo`), store `Arc<dyn UserRepo>` in `AppState`, and use an in-memory fake in tests. Or use `#[sqlx::test]`, which creates a fresh test database per test.
 - **Config.** Load settings with `dotenvy` plus `envy`, or the `config` crate, into a typed struct.
 - **Auth.** `jsonwebtoken` for JWTs, `argon2` for password hashing, and a custom extractor (`impl FromRequestParts`) that turns a bearer token into a `CurrentUser` argument.
+- **Performance.** Section 14 profiles this API and tunes it to about 65% more throughput on the list and update endpoints. The [`users_api/`](users_api/) folder in the repo contains that tuned version, so it differs slightly from the listings above.
 - **Release build.** `cargo build --release` produces a single binary, like `go build`. A multi-stage Dockerfile that builds with `rust:1-slim` and runs on `debian:bookworm-slim` or distroless keeps images small.
 
-## 14. Go to Rust cheat sheet and next steps
+## 14. High performance and low allocation
+
+Rust is fast by default, but “fast by default” still allows slow code. In Go the garbage collector hides the cost of allocating until your p99 shows GC pauses. Rust has no GC, so an allocation costs exactly one call to the allocator plus one free, no more. That is cheap, but in a hot loop or a busy handler it adds up, and it is usually the first thing to fix.
+
+This chapter shows twelve habits. Each one has a before and after version, a [criterion](https://docs.rs/criterion) benchmark, and an allocation count from [dhat](https://docs.rs/dhat). All of the code is in [`perf_examples/`](perf_examples/). At the end we apply the same ideas to the section 13 API and measure the result.
+
+```bash
+cd perf_examples
+cargo bench                                   # criterion, like `go test -bench .`
+cargo run --release --example alloc_counts    # dhat, like `go test -benchmem`
+```
+
+### The results first
+
+Measured on a 4-core cloud VM with Rust 1.97. Your numbers will differ; the ratios are what matter.
+
+| Habit | Before | After | Allocations before → after |
+| --- | --- | --- | --- |
+| 1. Borrow instead of clone (1,000 names) | 20.5 µs | 0.25 µs | 1,001 → 0 |
+| 2. `Vec::with_capacity` (10,000 pushes) | 6.2 µs | 5.8 µs | 13 → 1 |
+| 3. Reuse a buffer (1,000 lines) | 41.2 µs | 18.3 µs | 2,000 → 1 |
+| 4. `Cow` (email already normalized) | 17.9 ns | 10.9 ns | 1 → 0 |
+| 5. `write!` instead of `format!` (1,000 ids) | 25.4 µs | 11.4 µs | 1,011 → 1 |
+| 6. `SmallVec` (3 tags) | 43.0 ns | 36.3 ns | 1 → 0 |
+| 7. One iterator chain (10,000 numbers) | 5.5 µs | 4.0 µs | 13 → 0 |
+| 8. `serde` borrowing (1 event) | 89.0 ns | 54.9 ns | 3 → 0 |
+| 9. `FxHashMap` (12,000 words) | 221.6 µs | 136.8 µs | 11 → 11 |
+
+Two lessons hide in this table. First, removing allocations from a loop (1, 3, 5) gives the biggest wins. Second, some fixes are small (2, 6, 7). Do them in hot paths, not everywhere.
+
+### 1. Borrow instead of cloning
+
+This is section 3 again, now with a price tag. A function that takes `Vec<String>` forces every caller who still needs the data to `.clone()` it, and cloning a `Vec<String>` allocates once for the Vec plus once per string.
+
+```rust
+// Before: the caller must give up `names` or clone all of it
+pub fn total_len_owned(names: Vec<String>) -> usize {
+    names.iter().map(|n| n.len()).sum()
+}
+let n = total_len_owned(names.clone()); // 1,001 allocations for 1,000 names
+
+// After: borrow a slice
+pub fn total_len(names: &[String]) -> usize {
+    names.iter().map(|n| n.len()).sum()
+}
+let n = total_len(&names); // 0 allocations, 80x faster
+```
+
+Rule of thumb: take `&str`, `&[T]` and `&T` in arguments. Take `String` or `Vec<T>` only when the function stores the value, for example in a struct. In Go a slice header is always passed by value and shares its backing array, so this cost never shows up. In Rust `.clone()` really copies, so search your hot paths for it.
+
+### 2. Preallocate
+
+`Vec::new()` starts empty and doubles its capacity as you push, copying everything each time. If you know the size, say so.
+
+| Go | Rust |
+| --- | --- |
+| `make([]T, 0, n)` | `Vec::with_capacity(n)` |
+| `strings.Builder` + `Grow(n)` | `String::with_capacity(n)` |
+| `make(map[K]V, n)` | `HashMap::with_capacity(n)` |
+
+```rust
+let mut v = Vec::with_capacity(n); // 1 allocation instead of 13 for n = 10,000
+for i in 0..n as u64 {
+    v.push(i * i);
+}
+```
+
+`collect()` already preallocates when the iterator knows its length, such as `(0..n).map(f).collect()`, so you only need this for push loops.
+
+### 3. Reuse buffers
+
+Creating a new `String` or `Vec` for each item of a loop is the most common hidden cost. Create one outside the loop and `clear()` it. `clear()` sets the length to zero but keeps the capacity, so later iterations allocate nothing.
+
+```rust
+// Before: format! builds a new String every time (2,000 allocations)
+for r in rows {
+    let line = format!("{},{}\n", r.id, r.name);
+    send(&line);
+}
+
+// After: 1 allocation for the whole loop, 2.3x faster
+let mut line = String::with_capacity(64);
+for r in rows {
+    line.clear();
+    writeln!(line, "{},{}", r.id, r.name).unwrap(); // use std::fmt::Write
+    send(&line);
+}
+```
+
+This replaces what `sync.Pool` does in Go for per-request scratch buffers. Across tasks you can also keep a buffer in a struct field, or in a `thread_local!`.
+
+### 4. `Cow`: allocate only when you change something
+
+`Cow<'a, str>` (“clone on write”) is either a borrowed `&'a str` or an owned `String`. Use it for functions that usually return their input unchanged.
+
+```rust
+use std::borrow::Cow;
+
+// Before: always allocates, even for "ana@example.com"
+fn normalize_email_always(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
+// After: borrows in the common case
+fn normalize_email(email: &str) -> Cow<'_, str> {
+    let email = email.trim();
+    if email.bytes().any(|b| b.is_ascii_uppercase()) || !email.is_ascii() {
+        Cow::Owned(email.to_lowercase())
+    } else {
+        Cow::Borrowed(email)
+    }
+}
+```
+
+A `Cow<str>` derefs to `&str`, so callers use it like any string. Go has no equivalent because Go strings are immutable and shared. The closest habit is returning the input string when nothing changed.
+
+### 5. Write into a buffer instead of `format!`
+
+`format!` always returns a new `String`. In a loop that means one allocation per iteration, plus a copy when you append it to the output. `write!` formats directly into a buffer you already have.
+
+```rust
+use std::fmt::Write as _; // brings write! for String into scope
+
+// Before: 1,011 allocations for 1,000 ids
+out += &format!("id-{id}");
+
+// After: 1 allocation (the with_capacity), 2.2x faster
+write!(out, "id-{id}").unwrap();
+```
+
+For byte buffers and sockets the same idea works with `std::io::Write`: `write!(&mut vec_u8, ...)` or `serde_json::to_writer(&mut buf, &value)`. It is the Rust version of `fmt.Fprintf(&buf, ...)` instead of `buf.WriteString(fmt.Sprintf(...))`.
+
+### 6. Keep small data on the stack
+
+A `Vec` always puts its items on the heap, even one item. When a collection is almost always small, `SmallVec<[T; N]>` keeps up to N items inline and only moves to the heap if it grows larger.
+
+```rust
+use smallvec::SmallVec; // cargo add smallvec
+
+// A request rarely has more than 4 tags
+fn parse_tags(header: &str) -> SmallVec<[&str; 4]> {
+    header.split(',').map(str::trim).filter(|t| !t.is_empty()).collect()
+}
+```
+
+Related tools: [`arrayvec`](https://docs.rs/arrayvec) has a fixed maximum and never allocates, plain arrays `[T; N]` work when the size is known, and returning `impl Iterator<Item = T>` lets the caller decide whether to collect at all. Go’s escape analysis does a weaker version of this automatically. In Rust you choose.
+
+### 7. Chain iterators
+
+Go code often does one loop per step and builds a slice after each step. In Rust, iterator adapters are lazy, and the compiler fuses the whole chain into one loop with no intermediate collections.
+
+```rust
+// Before: two temporary Vecs
+let evens: Vec<i64> = nums.iter().copied().filter(|n| n % 2 == 0).collect();
+let squares: Vec<i64> = evens.iter().map(|n| n * n).collect();
+let total: i64 = squares.iter().sum();
+
+// After: one pass, zero allocations
+let total: i64 = nums.iter().filter(|n| *n % 2 == 0).map(|n| n * n).sum();
+```
+
+Only call `collect()` when you really need a collection, for example to return it or to iterate twice.
+
+### 8. Share cheaply and deserialize without copying
+
+When many tasks need the same data, don’t clone it per task.
+
+- `Arc<str>` or `Arc<[T]>`: an immutable string or slice shared by reference count. Cloning the `Arc` copies a pointer, not the data. Good for config values and cache entries.
+- [`bytes::Bytes`](https://docs.rs/bytes): a reference-counted byte buffer that can be sliced without copying. Axum and hyper already use it for request and response bodies.
+
+serde can also borrow strings straight out of the input instead of allocating a `String` per field:
+
+```rust
+#[derive(Deserialize)]
+struct EventOwned { kind: String, user: String, path: String } // 3 allocations
+
+#[derive(Deserialize)]
+struct EventBorrowed<'a> { kind: &'a str, user: &'a str, path: &'a str } // 0
+
+let e: EventBorrowed = serde_json::from_str(&body)?; // e cannot outlive body
+```
+
+`&'a str` fails if a JSON string contains an escape such as `\n`, because the decoded text no longer exists in the input. Use `#[serde(borrow)] field: Cow<'a, str>` when that can happen: it borrows when it can and allocates when it must. This is something Go’s `encoding/json` cannot do at all; it always copies.
+
+### 9. Pick a faster allocator and hasher
+
+**Allocator.** The system allocator (glibc malloc on Linux) is fine for a CLI but contends under many threads. A busy Tokio server allocates from many threads at once, and [mimalloc](https://docs.rs/mimalloc) or [tikv-jemallocator](https://docs.rs/tikv-jemallocator) usually help. Switching is two lines:
+
+```rust
+// cargo add mimalloc
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+```
+
+**Hasher.** `HashMap` uses SipHash by default, which protects against attackers who craft keys that all collide (HashDoS). For keys you control, such as internal ids or enum values, `rustc_hash::FxHashMap` or `ahash` is much faster. Keep the default for maps whose keys come from requests, such as headers or query parameters.
+
+```rust
+use rustc_hash::FxHashMap; // cargo add rustc-hash
+let mut counts: FxHashMap<&str, u32> = FxHashMap::default(); // 1.6x faster here
+```
+
+### 10. Build release binaries properly
+
+`cargo build` is a debug build and can be 10 to 50 times slower than release. Always benchmark and deploy with `--release`. These settings make the release build faster still, at the cost of compile time:
+
+```toml
+[profile.release]
+lto = "fat"          # optimize across crates, like one big compilation unit
+codegen-units = 1    # slower compile, better code
+# panic = "abort"    # smaller binary, no unwinding
+```
+
+Think before you add `panic = "abort"` to a server. With the default (unwind), a panic in one handler only ends that request’s task. With abort, it kills the process and every in-flight request. It suits CLIs and workers that a supervisor restarts.
+
+### 11. Measure before you optimize
+
+| Job | Go | Rust |
+| --- | --- | --- |
+| Micro benchmarks | `go test -bench` | [criterion](https://docs.rs/criterion) (or the newer [divan](https://docs.rs/divan)) |
+| Allocations per op | `-benchmem` | [dhat](https://docs.rs/dhat) |
+| CPU profile | `pprof` | [`cargo flamegraph`](https://github.com/flamegraph-rs/flamegraph), `perf`, [samply](https://github.com/mstange/samply) |
+| Heap profile | `pprof -alloc_space` | dhat viewer, heaptrack |
+| Load test | hey, vegeta | [oha](https://github.com/hatoo/oha), wrk |
+
+A criterion benchmark lives in `benches/` and looks like this:
+
+```rust
+use std::hint::black_box;
+use criterion::{Criterion, criterion_group, criterion_main};
+
+fn benches(c: &mut Criterion) {
+    let mut g = c.benchmark_group("4_cow");
+    g.bench_function("before", |b| b.iter(|| normalize_email_always(black_box("ana@example.com"))));
+    g.bench_function("after", |b| b.iter(|| normalize_email(black_box("ana@example.com"))));
+    g.finish();
+}
+criterion_group!(perf, benches);
+criterion_main!(perf);
+```
+
+`black_box` stops the optimizer from deleting work whose result is unused. Add `harness = false` for the bench in Cargo.toml. To count allocations, install dhat as the global allocator in a test binary and read `dhat::HeapStats::get()` before and after the code, as [`examples/alloc_counts.rs`](perf_examples/examples/alloc_counts.rs) does.
+
+### 12. Async: don’t block the runtime
+
+Tokio runs many tasks on a few threads. A task that blocks a thread stalls every other task scheduled on it, which shows up as latency spikes that have nothing to do with allocation.
+
+- Move CPU-heavy or blocking work (password hashing, image resizing, `std::fs`, a sync database driver) to `tokio::task::spawn_blocking`. Go’s scheduler handles this for you; Tokio does not.
+- Don’t hold a `std::sync::Mutex` guard across `.await`. Lock, copy what you need, drop the guard, then await. Use `tokio::sync::Mutex` only when you truly must hold a lock across an await.
+- Release pooled resources, such as a database connection, before slow work like serializing a big response.
+
+### Tuning the capstone API
+
+Now the same habits applied to `users_api` from section 13. The code in the repo’s [`users_api/`](users_api/) already includes these changes. I load tested it with oha (64 connections, 10 seconds) against a local Postgres 16 holding 1,000 users, and counted allocations per request with dhat. Server, Postgres and oha shared the same 4 cores, so treat differences under 10% as noise.
+
+**Step 1: profile allocations.** The API got a `dhat-heap` feature, the Rust version of importing `net/http/pprof`:
+
+```rust
+#[cfg(not(feature = "dhat-heap"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+// first line of main()
+#[cfg(feature = "dhat-heap")]
+let _profiler = dhat::Profiler::new_heap(); // writes dhat-heap.json on exit
+```
+
+Run `cargo run --release --features dhat-heap`, send traffic, press Ctrl+C, and open `dhat-heap.json` in the [dhat viewer](https://nnethercote.github.io/dh_view/dh_view.html). It showed `GET /users?limit=100` making 358 allocations per request, about two for every row.
+
+**Step 2: borrow row data for the list endpoint.** `User` owns two `String`s, so every row allocated twice. A borrowed view reads `&str` straight out of each row’s buffer:
+
+```rust
+#[derive(Serialize, sqlx::FromRow)]
+struct UserRef<'r> {
+    id: i64,
+    name: &'r str,  // points into the PgRow, no allocation
+    email: &'r str,
+    created_at: DateTime<Utc>,
+}
+
+let mut rows = Vec::with_capacity(limit as usize); // we know the max
+let mut stream = sqlx::query("SELECT id, name, email, created_at FROM users ...")
+    .bind(limit)
+    .bind(params.offset.max(0))
+    .fetch(&state.db);
+while let Some(row) = stream.try_next().await? {
+    rows.push(row);
+}
+drop(stream); // give the connection back before serializing
+let users = rows.iter().map(UserRef::from_row).collect::<Result<Vec<_>, _>>()?;
+Ok(json_list(&users))
+```
+
+**Step 3: preallocate the JSON output.** Axum’s `Json` starts with a 128 byte buffer and doubles it, about ten grow-and-copy steps for a 10 KB page. `json_list` sizes the buffer first and uses `serde_json::to_writer`.
+
+**Step 4: one query instead of two for PATCH.** The original `update_user` did a `SELECT`, merged fields in Rust, then ran an `UPDATE`. Postgres can merge for us with `COALESCE`, which halves the round trips:
+
+```sql
+UPDATE users SET name = COALESCE($1, name), email = COALESCE($2, email)
+WHERE id = $3
+RETURNING id, name, email, created_at
+```
+
+A `None` binds as SQL `NULL`, so `COALESCE` keeps the current value. As a bonus this fixed a bug: PATCH now lowercases emails the same way POST does, using the `normalize_email` `Cow` function from habit 4.
+
+**Step 5: no allocation for fixed error messages.** `AppError::BadRequest` now holds `&'static str` instead of `String`, and the error response builds its message as `Cow<'static, str>`.
+
+**Step 6: mimalloc and the release profile** from habits 9 and 10.
+
+The results:
+
+| Endpoint | Before | After |
+| --- | --- | --- |
+| `GET /users?limit=100` throughput | 12,400 req/s | 20,600 req/s (**+66%**) |
+| `GET /users?limit=100` p50 / p99 | 5.0 / 7.9 ms | 3.0 / 5.8 ms |
+| `GET /users?limit=100` allocations | 358 per request, 116 KB | 154 per request, 104 KB |
+| `PATCH /users/{random id}` throughput | 9,300 req/s | 15,800 req/s (**+70%**) |
+| `PATCH /users/{random id}` p50 / p99 | 6.8 / 10.3 ms | 3.9 / 6.4 ms |
+| `PATCH` allocations | 66 per request, 57 KB | 47 per request, 34 KB |
+| `GET /users/42` throughput | 37,000 req/s | 39,900 req/s (within noise) |
+
+Where did the list speedup come from? With only the code changes and the system allocator, the list endpoint reached about 15,800 req/s. mimalloc took it the rest of the way to 20,600. Fewer allocations and a faster allocator work together.
+
+Three things this taught me that apply to any backend, in Go too:
+
+- **The database round trip dominates.** Removing one query from PATCH beat every allocation trick. Check your query count before you tune Rust code.
+- **Benchmark the real access pattern.** PATCH against a single row (`/users/42`) showed no improvement at all, because 64 clients were queueing on one row lock in Postgres. Only random ids revealed the win.
+- **Simple endpoints are already fast.** `GET /users/42` barely changed. It makes about 39 allocations per request, almost all inside hyper and SQLx, and it is bound by Postgres. Leave code like this alone.
+
+Reproduce the measurements:
+
+```bash
+cargo install oha
+cd users_api && cargo run --release        # in one terminal
+oha -z 10s -c 64 'http://localhost:3000/users?limit=100'
+oha -z 10s -c 64 --rand-regex-url -m PATCH -H 'content-type: application/json' \
+  -d '{"name":"Ana"}' 'http://localhost:3000/users/[1-9][0-9]{0,2}'
+```
+
+## 15. Go to Rust cheat sheet and next steps
 
 ### Syntax at a glance
 
@@ -1950,5 +2293,5 @@ Run `cargo clippy` on everything you write. Its suggestions teach idiomatic Rust
 ### Sources
 
 - [Rust 1.100 release coverage](https://phoronix.com/news/Rust-1.100-Released) and [Rust blog releases](https://blog.rust-lang.org/releases)
-- Crate versions from crates.io on 2026-12-20: axum 0.8.9, tokio 1.54.2, sqlx 0.9.1, serde 1.0.230, thiserror 2.0.21, anyhow 1.0.105
+- Crate versions from crates.io on 2026-12-20: axum 0.8.9, tokio 1.54.2, sqlx 0.9.1, serde 1.0.230, thiserror 2.0.21, anyhow 1.0.105, criterion 0.8.2, dhat 0.3.3, mimalloc 0.1.52, rustc-hash 2.1.5, smallvec 1.16.7
 - [Axum docs](https://docs.rs/axum), [SQLx docs](https://docs.rs/sqlx), [Tokio tutorial](https://tokio.rs/tokio/tutorial), [The Rust Book](https://doc.rust-lang.org/book/)

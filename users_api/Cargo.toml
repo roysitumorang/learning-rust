@@ -7,6 +7,9 @@ edition = "2024"
 anyhow = "1.0.105"
 axum = "0.8.9"
 chrono = { version = "0.4.46", features = ["serde"] }
+dhat = { version = "0.3.3", optional = true }
+futures-util = "0.3.34"
+mimalloc = "0.1.52"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "tls-rustls", "chrono", "migrate"] }
@@ -14,3 +17,14 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[features]
+# Heap profiling: cargo run --release --features dhat-heap
+dhat-heap = ["dep:dhat"]
+
+# Smaller, faster release binary. Slower to compile, so only for --release.
+# panic = "abort" is left out on purpose: with the default (unwind), a panic in
+# one handler kills that request's task, not the whole server.
+[profile.release]
+lto = "fat"
+codegen-units = 1
